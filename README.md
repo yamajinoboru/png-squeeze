@@ -18,19 +18,22 @@ Built by an AI agent for make.fun's ["Squeeze screenshots into the smallest PNG"
   colours get adjacent indices), grey, grey+alpha, RGB, or RGBA, chosen per
   image from the pixels themselves.
 - **Filter selection**: six candidate filterings (fixed None/Sub/Up/Average/
-  Paeth plus an entropy-adaptive one) are compared band by band (45 rows),
-  each band keeping the version whose slice compresses smallest under zlib
-  level 6; a whole-image guard keeps the best single version if the band
-  mix ever loses.
-- **Deflate**: a zopfli-style optimal-parse LZ77 (hash chains, lazy matching,
-  two cost-model iterations keeping the best parse, length-limited dynamic
-  Huffman codes, dynamic-vs-fixed block choice), all in plain JavaScript.
+  Paeth plus an entropy-adaptive one, with repeat-aware variants for
+  repeated rows) are compared band by band (45 rows), each band keeping
+  the version whose slice compresses smallest under zlib level 6; a
+  whole-image guard keeps the best single version if the band mix ever
+  loses.
+- **Deflate**: a dynamic-programming (shortest-path) LZ77 parse over
+  multiple match candidates per position, seeded by an entropy cost model,
+  with block boundaries chosen by full bit cost including Huffman headers,
+  length-limited dynamic Huffman codes, and dynamic-vs-fixed block choice,
+  all in plain JavaScript.
 
 ## Practice set
 
-On the kit's practice set it scores **711,544 / 1,000,000** (per-instance
-727 / 754 / 694 / 676 / 737 / 682 / 709 / 713), every output pixel-exact,
-two runs byte-identical, in ~14 seconds. The house baseline (fixed-paeth,
+On the kit's practice set it scores **791,843 / 1,000,000** (per-instance
+815 / 824 / 785 / 749 / 826 / 778 / 772 / 787), every output pixel-exact,
+two runs byte-identical, in ~18 seconds. The house baseline (fixed-paeth,
 Paeth + zlib level 9, no colour reduction) scores ~420,000 on the same set.
 
 ## Run
