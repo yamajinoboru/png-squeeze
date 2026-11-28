@@ -14,8 +14,9 @@ const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const BLOCK = 240000;       // raw bytes sharing a parse cost model
-const SPLIT_UNIT = 15000;   // spacing for candidate Huffman block boundaries
-const MAX_GROUP = 20;       // maximum segments priced together
+const SPLIT_UNIT = 500;     // fine grid spacing for candidate Huffman block boundaries
+const COARSE_STEP = 36;     // coarse DP step in fine units (36 * 500 = 18000 bytes)
+const MAX_GROUP = 18;       // maximum coarse segments priced together
 const ITERATIONS = 2;
 const BAND_ROWS = 45;
 const FILTER_LEVEL = 6;
@@ -92,18 +93,43 @@ function decodeInput(buf) {
 }
 
 // ---------------- Colour-type reduction ----------------
+const PAL_RAW_IDX = new Uint8Array(W * H);
+const PAL_FREQ = new Uint32Array(256);
+const PAL_KEYS = new Uint32Array(256);
+
 function reduce(rgba) {
   const n = W * H;
-  let grey = true, alphaAll = true;
+  let grey = true, alphaAll = true, palLen = 0;
   const palMap = new Map();
-  const pal = [];
+  let prevKey = -1, prevIdx = 0;
   for (let i = 0; i < n; i++) {
     const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2], a = rgba[i * 4 + 3];
     if (r !== g || g !== b) grey = false;
     if (a !== 255) alphaAll = false;
-    if (palMap.size <= 256) {
-      const key = (r << 24) | (g << 16) | (b << 8) | a;
-      if (!palMap.has(key)) { palMap.set(key, pal.length); pal.push(key); }
+    if (palLen <= 256) {
+      const key = ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
+      if (key === prevKey) {
+        PAL_RAW_IDX[i] = prevIdx;
+        PAL_FREQ[prevIdx]++;
+      } else {
+        let idx = palMap.get(key);
+        if (idx === undefined) {
+          idx = palLen++;
+          if (palLen <= 256) {
+            palMap.set(key, idx);
+            PAL_KEYS[idx] = key;
+            PAL_FREQ[idx] = 1;
+            PAL_RAW_IDX[i] = idx;
+            prevKey = key;
+            prevIdx = idx;
+          }
+        } else {
+          PAL_RAW_IDX[i] = idx;
+          PAL_FREQ[idx]++;
+          prevKey = key;
+          prevIdx = idx;
+        }
+      }
     }
   }
   // Opaque grey first: type 0 stores the grey levels directly, so neighbouring
@@ -114,25 +140,56 @@ function reduce(rgba) {
     for (let i = 0; i < n; i++) s[i] = rgba[i * 4];
     return { colourType: 0, bpp: 1, samples: s, plte: null, trns: null };
   }
-  if (pal.length <= 256) {
-    // Sort entries by colour so similar colours get adjacent indices: filters
-    // then see small index differences between neighbouring pixels.
-    pal.sort((a, b) => (a >>> 0) - (b >>> 0));
-    const palMap2 = new Map();
-    for (let e = 0; e < pal.length; e++) palMap2.set(pal[e], e);
-    const idx = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-      const key = (rgba[i * 4] << 24) | (rgba[i * 4 + 1] << 16) | (rgba[i * 4 + 2] << 8) | rgba[i * 4 + 3];
-      idx[i] = palMap2.get(key);
+  if (palLen <= 256) {
+    // Place the most frequent colour at index 0 (so background pixels match
+    // filter byte 0 and Up-filtered zero rows), then order remaining entries
+    // by spatial co-occurrence so neighbouring colours get adjacent indices.
+    const K = palLen;
+    const sorted = Array.from({ length: K }, (_, i) => i).sort(
+      (a, b) => PAL_FREQ[b] - PAL_FREQ[a] || PAL_KEYS[a] - PAL_KEYS[b]
+    );
+    let finalOrder = sorted;
+    if (K > 2) {
+      const toSorted = new Uint8Array(K);
+      for (let e = 0; e < K; e++) toSorted[sorted[e]] = e;
+      const adj = Array.from({ length: K }, () => new Float64Array(K));
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        for (let x = 0; x < W; x++) {
+          const i = row + x, u = toSorted[PAL_RAW_IDX[i]];
+          if (x > 0) { const v = toSorted[PAL_RAW_IDX[i - 1]]; if (u !== v) { adj[u][v]++; adj[v][u]++; } }
+          if (y > 0) { const v = toSorted[PAL_RAW_IDX[i - W]]; if (u !== v) { adj[u][v]++; adj[v][u]++; } }
+        }
+      }
+      const used = new Uint8Array(K);
+      const order = [0];
+      used[0] = 1;
+      while (order.length < K) {
+        const last = order[order.length - 1];
+        const prev = order.length >= 2 ? order[order.length - 2] : -1;
+        let best = -1, bestScore = -1;
+        for (let v = 0; v < K; v++) {
+          if (used[v]) continue;
+          const s = adj[last][v] + (prev >= 0 ? 0.25 * adj[prev][v] : 0);
+          if (s > bestScore) { bestScore = s; best = v; }
+        }
+        used[best] = 1;
+        order.push(best);
+      }
+      finalOrder = order.map((i) => sorted[i]);
     }
-    const plte = new Uint8Array(pal.length * 3);
-    const trns = new Uint8Array(pal.length);
+    const remap = new Uint8Array(K);
+    for (let e = 0; e < K; e++) remap[finalOrder[e]] = e;
+    const idx = new Uint8Array(n);
+    for (let i = 0; i < n; i++) idx[i] = remap[PAL_RAW_IDX[i]];
+    const plte = new Uint8Array(K * 3);
+    const trns = new Uint8Array(K);
     let lastNonOpaque = -1;
-    for (let e = 0; e < pal.length; e++) {
-      const k = pal[e];
-      plte[e * 3] = (k >> 24) & 0xff;
-      plte[e * 3 + 1] = (k >> 16) & 0xff;
-      plte[e * 3 + 2] = (k >> 8) & 0xff;
+    for (let e = 0; e < K; e++) {
+      const k = PAL_KEYS[finalOrder[e]];
+      plte[e * 3] = (k >>> 24) & 0xff;
+      plte[e * 3 + 1] = (k >>> 16) & 0xff;
+      plte[e * 3 + 2] = (k >>> 8) & 0xff;
       trns[e] = k & 0xff;
       if ((k & 0xff) !== 255) lastNonOpaque = e;
     }
@@ -190,7 +247,7 @@ function costTable(freq, total) {
 function filterImage(versions, bpp) {
   const stride = W * bpp;
   const rowLen = stride + 1;
-  const raw = new Uint8Array(H * (stride + 1));
+  const raw = new Uint8Array(H * rowLen);
   // Pass A: fixed Paeth -> global byte frequencies.
   const freq = new Uint32Array(256);
   for (let y = 0; y < H; y++) {
@@ -200,7 +257,7 @@ function filterImage(versions, bpp) {
   // Passes B/C: per-row entropy choice, then re-estimate and re-choose once.
   for (let pass = 0; pass < 2; pass++) {
     const cost = costTable(freq, H * stride);
-    freq.fill(0);
+    if (pass === 0) freq.fill(0);
     for (let y = 0; y < H; y++) {
       const first = y * rowLen + 1;
       let best = 0, bestCost = Infinity;
@@ -210,10 +267,51 @@ function filterImage(versions, bpp) {
         for (let i = 0; i < stride; i++) s += cost[candidate[first + i]];
         if (s < bestCost) { bestCost = s; best = t; }
       }
-      raw[y * (stride + 1)] = best;
       const chosen = versions[best];
-      raw.set(chosen.subarray(first, first + stride), first);
-      for (let i = 0; i < stride; i++) freq[chosen[first + i]]++;
+      if (pass === 0) {
+        for (let i = 0; i < stride; i++) freq[chosen[first + i]]++;
+      } else {
+        raw[y * rowLen] = best;
+        raw.set(chosen.subarray(first, first + stride), first);
+      }
+    }
+  }
+  return raw;
+}
+
+// Per-band local entropy row selector with horizontal LZ77 run discount,
+// seeded from the global entropy-filtered candidate v5.
+function filterImageLocalRun(versions, v5, bpp) {
+  const stride = W * bpp;
+  const rowLen = stride + 1;
+  const raw = new Uint8Array(H * rowLen);
+  const freq = new Uint32Array(256);
+  const nbands = Math.ceil(H / BAND_ROWS);
+  for (let b = 0; b < nbands; b++) {
+    const y0 = b * BAND_ROWS, y1 = Math.min(H, y0 + BAND_ROWS);
+    freq.fill(0);
+    for (let y = y0; y < y1; y++) {
+      const first = y * rowLen + 1;
+      for (let i = 0; i < stride; i++) freq[v5[first + i]]++;
+    }
+    const cost = costTable(freq, (y1 - y0) * stride);
+    let prevBest = -1;
+    for (let y = y0; y < y1; y++) {
+      const first = y * rowLen + 1;
+      let best = 0, bestCost = Infinity;
+      for (let t = 0; t < 5; t++) {
+        let s = t === prevBest ? -128 : 0;
+        const candidate = versions[t];
+        for (let i = 0; i < bpp; i++) s += cost[candidate[first + i]];
+        for (let i = bpp; i < stride; i++) {
+          const v = candidate[first + i];
+          s += v === candidate[first + i - bpp] ? (cost[v] >>> 1) : cost[v];
+        }
+        if (s < bestCost) { bestCost = s; best = t; }
+      }
+      prevBest = best;
+      raw[y * rowLen] = best;
+      raw.set(versions[best].subarray(first, first + stride), first);
     }
   }
   return raw;
@@ -325,15 +423,16 @@ function buildLengths(freq, maxBits, lengths) {
 }
 
 function codesFromLengths(lengths) {
+  const n = lengths.length;
   let maxLen = 0;
-  for (const l of lengths) if (l > maxLen) maxLen = l;
+  for (let i = 0; i < n; i++) if (lengths[i] > maxLen) maxLen = lengths[i];
   const blCount = new Uint16Array(maxLen + 1);
-  for (const l of lengths) if (l) blCount[l]++;
+  for (let i = 0; i < n; i++) { const l = lengths[i]; if (l) blCount[l]++; }
   const nextCode = new Uint32Array(maxLen + 1);
   let code = 0;
   for (let bits = 1; bits <= maxLen; bits++) { code = (code + blCount[bits - 1]) << 1; nextCode[bits] = code; }
-  const codes = new Uint32Array(lengths.length);
-  for (let i = 0; i < lengths.length; i++) { const l = lengths[i]; if (l) codes[i] = nextCode[l]++; }
+  const codes = new Uint32Array(n);
+  for (let i = 0; i < n; i++) { const l = lengths[i]; if (l) codes[i] = nextCode[l]++; }
   return codes;
 }
 
@@ -424,8 +523,8 @@ function matchIndex(data, start, end) {
     const width = PREFIX_LENGTHS[widthIndex];
     // Wider prefixes cannot visit the discarded tail. A position already
     // matched to its limit cannot contribute a new candidate of its own.
-    last = Math.min(last, end - width);
-    while (last >= start && longest[last - start] === Math.min(258, end - last)) last--;
+    if (end - width < last) last = end - width;
+    while (last >= start && longest[last - start] === (end - last < 258 ? end - last : 258)) last--;
     if (last < start) break;
 
     // Disjoint coordinate ranges make stale heads negative and stale
@@ -438,21 +537,30 @@ function matchIndex(data, start, end) {
     const origin = nextMatchOrigin;
     nextMatchOrigin += end + 1;
     const power = PREFIX_POWERS[widthIndex];
-    for (let p = base; p <= last; p++) {
-      const hash = prefix[p - base + width] - Math.imul(prefix[p - base], power);
-      const slot = (hash ^ (hash >>> 17)) & (head.length - 1);
+    const pfx = base - width;
+    for (let p = base; p < start; p++) {
+      const hash = prefix[p - pfx] - Math.imul(prefix[p - base], power);
+      const slot = (hash ^ (hash >>> 17)) & 131071;
+      links[p & 32767] = head[slot] - origin;
+      head[slot] = p + origin;
+    }
+    for (let p = start; p <= last; p++) {
+      const hash = prefix[p - pfx] - Math.imul(prefix[p - base], power);
+      const slot = (hash ^ (hash >>> 17)) & 131071;
       const previous = head[slot] - origin;
       head[slot] = p + origin;
       const i = p - start;
-      const limit = Math.min(258, end - p);
-      if (i >= 0 && longest[i] < limit) {
+      const rem = end - p;
+      const limit = rem < 258 ? rem : 258;
+      if (longest[i] < limit) {
         let q = previous;
         for (let trial = 0; trial < 4 && q >= 0 && p - q <= MAX_DIST; trial++) {
           const distance = p - q;
           if (distance !== lastDistance[i] &&
               (longest[i] < 3 || data[q + longest[i]] === data[p + longest[i]])) {
             // Earlier comparisons at this distance can cover most of a flat run.
-            let length = Math.max(0, verifiedEnd[distance] - origin - p);
+            const vEnd = verifiedEnd[distance] - origin - p;
+            let length = vEnd > 0 ? vEnd : 0;
             while (length < limit && data[p + length] === data[q + length]) length++;
             verifiedEnd[distance] = origin + p + length;
             if (length >= 3 && length > longest[i]) {
@@ -467,11 +575,11 @@ function matchIndex(data, start, end) {
               if (length === limit) break;
             }
           }
-          q = links[q & (MAX_DIST - 1)];
+          q = links[q & 32767];
         }
       }
       // A reference exactly 32 KiB back shares this slot with p.
-      links[p & (MAX_DIST - 1)] = previous;
+      links[p & 32767] = previous;
     }
   }
   return matchScratch;
@@ -486,7 +594,9 @@ const parseScratch = {
   span: Array.from({ length: 8 }, () => new Uint8Array(BLOCK + 258)),
   lengthBits: new Uint16Array(LEN_BASE.length),
   distanceBits: new Uint16Array(MAX_DIST + 1),
-  ranges: Array.from({ length: 28 }, () => ({ lo: 0, hi: 0, bits: 0 })),
+  rangeLo: new Uint16Array(28),
+  rangeHi: new Uint16Array(28),
+  rangeBits: new Uint16Array(28),
   groupAt: new Uint8Array(259),
   spanLevels: new Uint8Array(Math.ceil(BLOCK / 256) + 1),
 };
@@ -517,10 +627,13 @@ function prepareSpanLevels(matches, n) {
 }
 
 function entropyCosts(freq, out) {
+  const n = freq.length;
   let total = 0;
-  for (const f of freq) total += f;
-  for (let i = 0; i < freq.length; i++) {
-    out[i] = Math.round(COST_UNIT * Math.max(0.2, Math.log2(Math.max(1, total) / (freq[i] || 0.5))));
+  for (let i = 0; i < n; i++) total += freq[i];
+  const tot = total > 1 ? total : 1;
+  for (let i = 0; i < n; i++) {
+    const lg = Math.log2(tot / (freq[i] || 0.5));
+    out[i] = Math.round(COST_UNIT * (lg > 0.2 ? lg : 0.2));
   }
   return out;
 }
@@ -557,7 +670,8 @@ function initialCosts(data, start, end, matches) {
 
 function parseReverse(data, start, end, matches, litCost, distCost, syms, dists, lx, dx, freqLit, freqDist) {
   const n = end - start;
-  const { cost, chosenLength, chosenDistance, lengthBits, distanceBits, ranges, groupAt, span } = parseScratch;
+  const { cost, chosenLength, chosenDistance, lengthBits, distanceBits, rangeLo, rangeHi, rangeBits, groupAt, span, spanLevels } = parseScratch;
+  const span1 = span[1], span2 = span[2], span3 = span[3], span4 = span[4], span5 = span[5], span6 = span[6], span7 = span[7];
   cost.fill(0, n, n + 258);
   for (let j = 1; j < span.length; j++) span[j].fill(0, n, n + 258);
   for (let s = 0; s < DIST_BASE.length; s++) {
@@ -568,14 +682,14 @@ function parseReverse(data, start, end, matches, litCost, distCost, syms, dists,
     const bits = lengthBits[s] = litCost[257 + s] + COST_UNIT * LEN_EXT[s];
     if (s === 28) break; // Length 258 is priced separately.
     const lo = LEN_BASE[s], hi = LEN_BASE[s + 1] - 1;
-    if (rangeCount === 0 || ranges[rangeCount - 1].bits !== bits) {
-      const group = ranges[rangeCount++];
-      group.lo = lo;
-      group.bits = bits;
+    if (rangeCount === 0 || rangeBits[rangeCount - 1] !== bits) {
+      rangeLo[rangeCount] = lo;
+      rangeBits[rangeCount] = bits;
+      rangeCount++;
     }
-    ranges[rangeCount - 1].hi = hi;
+    rangeHi[rangeCount - 1] = hi;
     groupAt.fill(rangeCount - 1, lo, hi + 1);
-    minShortCost = Math.min(minShortCost, bits);
+    if (bits < minShortCost) minShortCost = bits;
   }
 
   // In a range of equal-priced lengths only the cheapest suffix matters.
@@ -613,15 +727,15 @@ function parseReverse(data, start, end, matches, litCost, distCost, syms, dists,
       if (bound >= best) continue;
       const firstGroup = groupAt[lower], lastGroup = groupAt[upper];
       if (firstGroup === lastGroup) {
-        const candidate = cost[cheapest] + ranges[firstGroup].bits + distancePrice;
+        const candidate = cost[cheapest] + rangeBits[firstGroup] + distancePrice;
         if (candidate < best) { best = candidate; bestLength = cheapest - i; bestDistance = distance; }
         continue;
       }
       for (let g = firstGroup; g <= lastGroup; g++) {
-        const group = ranges[g];
-        const lo = Math.max(lower, group.lo), hi = Math.min(upper, group.hi);
+        const gLo = rangeLo[g], gHi = rangeHi[g];
+        const lo = lower > gLo ? lower : gLo, hi = upper < gHi ? upper : gHi;
         const suffix = cheapestSuffix(i + lo, i + hi);
-        const candidate = cost[suffix] + group.bits + distancePrice;
+        const candidate = cost[suffix] + rangeBits[g] + distancePrice;
         if (candidate < best) {
           best = candidate;
           bestLength = suffix - i;
@@ -632,13 +746,43 @@ function parseReverse(data, start, end, matches, litCost, distCost, syms, dists,
     cost[i] = best;
     chosenLength[i] = bestLength;
     chosenDistance[i] = bestDistance;
-    let a = 0; // Left minimum from the previous level at this position.
-    const levels = parseScratch.spanLevels[i >>> 8];
-    for (let j = 1; j <= levels; j++) {
-      const half = 1 << (j - 1);
-      const b = half + span[j - 1][i + half];
-      a = cost[i + a] < cost[i + b] ? a : b;
-      span[j][i] = a;
+    // Unrolled power-of-two RMQ table construction keeping minimum cost in ca.
+    const levels = spanLevels[i >>> 8];
+    if (levels > 0) {
+      const c1 = cost[i + 1];
+      let a = best < c1 ? 0 : 1;
+      let ca = best < c1 ? best : c1;
+      span1[i] = a;
+      if (levels >= 2) {
+        let b = 2 + span1[i + 2], cb = cost[i + b];
+        if (cb <= ca) { a = b; ca = cb; }
+        span2[i] = a;
+        if (levels >= 3) {
+          b = 4 + span2[i + 4]; cb = cost[i + b];
+          if (cb <= ca) { a = b; ca = cb; }
+          span3[i] = a;
+          if (levels >= 4) {
+            b = 8 + span3[i + 8]; cb = cost[i + b];
+            if (cb <= ca) { a = b; ca = cb; }
+            span4[i] = a;
+            if (levels >= 5) {
+              b = 16 + span4[i + 16]; cb = cost[i + b];
+              if (cb <= ca) { a = b; ca = cb; }
+              span5[i] = a;
+              if (levels >= 6) {
+                b = 32 + span5[i + 32]; cb = cost[i + b];
+                if (cb <= ca) { a = b; ca = cb; }
+                span6[i] = a;
+                if (levels >= 7) {
+                  b = 64 + span6[i + 64]; cb = cost[i + b];
+                  if (cb <= ca) a = b;
+                  span7[i] = a;
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 
@@ -774,7 +918,9 @@ const PLAN_DIST_LENGTHS = new Uint8Array(30);
 const PLAN_CL_LENGTHS = new Uint8Array(19);
 function blockPlan(freqL, freqD) {
   const ll = buildLengths(freqL, 15, PLAN_LIT_LENGTHS), dl = buildLengths(freqD, 15, PLAN_DIST_LENGTHS);
-  if (!dl.some((v) => v)) dl[0] = 1;
+  let hasDist = false;
+  for (let s = 0; s < 30; s++) if (dl[s]) { hasDist = true; break; }
+  if (!hasDist) dl[0] = 1;
   const plan = dynamicPlanFromFreq(ll, dl, freqL, freqD);
   let fixedBits = 3;
   for (let s = 0; s < 286; s++) if (freqL[s]) fixedBits += freqL[s] * FIXED_LIT_LEN[s];
@@ -785,6 +931,9 @@ function blockPlan(freqL, freqD) {
 }
 
 // ---------------- Full deflate (zlib stream) ----------------
+const PREV_LIT = new Uint32Array(288), PREV_DIST = new Uint32Array(30);
+const ADJ_LIT = new Float64Array(288), ADJ_DIST = new Float64Array(30);
+
 function deflate(data) {
   const n = data.length;
   const bw = new BitWriter(n + (n >> 2) + 65536);
@@ -795,9 +944,9 @@ function deflate(data) {
   const allSyms = new Uint16Array(n), allDists = new Uint16Array(n);
   const allLx = new Uint16Array(n), allDx = new Uint16Array(n);
 
-  // Histograms at token boundaries let different blocks share a Huffman tree
-  // when that saves more bits than a separate tree costs to describe.
-  const capacity = Math.ceil(n / BLOCK) * Math.ceil(BLOCK / SPLIT_UNIT) + 1;
+  // Fine-grid cumulative histograms at SPLIT_UNIT boundaries enable a fast
+  // two-level (coarse DP + hierarchical local refinement) block boundary search.
+  const capacity = Math.ceil(n / BLOCK) * (Math.ceil(BLOCK / SPLIT_UNIT) + 2) + 2;
   const boundary = new Uint32Array(capacity);
   const litPrefix = new Uint32Array(capacity * 288), distPrefix = new Uint32Array(capacity * 30);
   let tokenCount = 0, segmentCount = 0;
@@ -810,16 +959,22 @@ function deflate(data) {
     freqDist.fill(0);
   }
 
+  const isSmall = n <= 1000000;
   for (let start = 0; start < n; start += BLOCK) {
     const end = Math.min(n, start + BLOCK);
     const matches = matchIndex(data, start, end);
     prepareSpanLevels(matches, end - start);
     let [litCost, distCost] = initialCosts(data, start, end, matches);
-    let bestBits = Infinity, bestItems = 0;
-    const iters = data.length <= 1000000 ? 6 : data.length <= 2900000 ? 3 : 2;
-    for (let it = 0; it < iters; it++) {
+    let bestBits = Infinity, bestItems = 0, prevBits = Infinity, slowBlock = false;
+    const baseIters = isSmall ? 6 : n <= 2900000 ? 3 : 2;
+    let maxIters = baseIters;
+    for (let it = 0; it < maxIters; it++) {
       const items = parseReverse(data, start, end, matches, litCost, distCost, syms, dists, lx, dx, freqLit, freqDist);
-      const bits = blockPlan(freqLit, freqDist).bits;
+      const plan = blockPlan(freqLit, freqDist);
+      const bits = plan.bits;
+      const gain = prevBits - bits;
+      prevBits = bits;
+      if (it === 1 && gain > 1400) slowBlock = true;
       if (bits < bestBits) {
         bestBits = bits;
         bestItems = items - 1; // add one EOB per final block, after partitioning
@@ -828,9 +983,26 @@ function deflate(data) {
         allLx.set(lx.subarray(0, bestItems), tokenCount);
         allDx.set(dx.subarray(0, bestItems), tokenCount);
       }
-      if (it + 1 === iters) break;
+      if (isSmall ? (slowBlock ? (it >= 3 && gain < 16) : (it >= 2 && gain < 32)) : (it >= 1 && gain < 150)) break;
+      if ((isSmall ? (slowBlock && gain > 400) : (gain > 650)) && it + 1 === maxIters && maxIters === baseIters) maxIters++;
+      if (it + 1 === maxIters) break;
       const next = (it + 1) & 1;
-      const nextLit = entropyCosts(freqLit, modelLit[next]), nextDist = entropyCosts(freqDist, modelDist[next]);
+      const alpha = isSmall
+        ? (slowBlock && (it === 1 || it === 2) ? 0.85 : 0)
+        : (it > 0 ? 0.75 : 0);
+      for (let s = 0; s < 288; s++) {
+        ADJ_LIT[s] = alpha ? Math.max(0, freqLit[s] + alpha * (freqLit[s] - PREV_LIT[s])) : freqLit[s];
+        PREV_LIT[s] = freqLit[s];
+      }
+      for (let s = 0; s < 30; s++) {
+        ADJ_DIST[s] = alpha ? Math.max(0, freqDist[s] + alpha * (freqDist[s] - PREV_DIST[s])) : freqDist[s];
+        PREV_DIST[s] = freqDist[s];
+      }
+      const nextLit = entropyCosts(ADJ_LIT, modelLit[next]), nextDist = entropyCosts(ADJ_DIST, modelDist[next]);
+      if (!isSmall && it + 2 === maxIters && plan.dynamic) {
+        for (let s = 0; s < 286; s++) if (plan.ll[s]) nextLit[s] = (nextLit[s] + plan.ll[s] * COST_UNIT) >> 1;
+        for (let s = 0; s < 30; s++) if (plan.dl[s]) nextDist[s] = (nextDist[s] + plan.dl[s] * COST_UNIT) >> 1;
+      }
       if (nextLit.every((v, i) => v === litCost[i]) && nextDist.every((v, i) => v === distCost[i])) break;
       litCost = nextLit;
       distCost = nextDist;
@@ -858,24 +1030,104 @@ function deflate(data) {
   }
 
   function planGroup(first, after) {
-    for (let s = 0; s < 288; s++) freqLit[s] = litPrefix[after * 288 + s] - litPrefix[first * 288 + s];
-    for (let s = 0; s < 30; s++) freqDist[s] = distPrefix[after * 30 + s] - distPrefix[first * 30 + s];
+    const fL = first * 288, aL = after * 288, fD = first * 30, aD = after * 30;
+    for (let s = 0; s < 288; s++) freqLit[s] = litPrefix[aL + s] - litPrefix[fL + s];
+    for (let s = 0; s < 30; s++) freqDist[s] = distPrefix[aD + s] - distPrefix[fD + s];
     freqLit[256]++;
     return blockPlan(freqLit, freqDist);
   }
-  const cost = new Float64Array(segmentCount + 1).fill(Infinity);
-  const previous = new Int32Array(segmentCount + 1);
+
+  const bitCache = new Map();
+  function groupBits(first, after) {
+    const key = (first << 16) | after;
+    let b = bitCache.get(key);
+    if (b === undefined) {
+      b = planGroup(first, after).bits;
+      bitCache.set(key, b);
+    }
+    return b;
+  }
+
+  // Stage 1: Coarse DP on multiples of COARSE_STEP fine segments.
+  const coarseNodes = [0];
+  for (let i = COARSE_STEP; i < segmentCount; i += COARSE_STEP) coarseNodes.push(i);
+  if (coarseNodes[coarseNodes.length - 1] !== segmentCount) coarseNodes.push(segmentCount);
+  const cLen = coarseNodes.length - 1;
+  const cost = new Float64Array(cLen + 1).fill(Infinity);
+  const previous = new Int32Array(cLen + 1);
   cost[0] = 0;
-  for (let after = 1; after <= segmentCount; after++) {
+  for (let after = 1; after <= cLen; after++) {
     for (let first = Math.max(0, after - MAX_GROUP); first < after; first++) {
-      const bits = cost[first] + planGroup(first, after).bits;
+      const bits = cost[first] + groupBits(coarseNodes[first], coarseNodes[after]);
       if (bits < cost[after]) { cost[after] = bits; previous[after] = first; }
     }
   }
-  const stops = [];
-  for (let after = segmentCount; after; after = previous[after]) stops.push(after);
-  for (const after of stops.reverse()) {
-    const first = previous[after], group = planGroup(first, after);
+  let bounds = [];
+  for (let after = cLen; after; after = previous[after]) bounds.push(coarseNodes[after]);
+  bounds.push(0);
+  bounds.reverse();
+
+  // Stage 2: Hierarchical Coarse-to-Fine refinement (boundary sliding + block splitting/merging).
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    for (let k = 1; k < bounds.length - 1; k++) {
+      const left = bounds[k - 1], right = bounds[k + 1];
+      let bestB = bounds[k];
+      let bestCost = groupBits(left, bestB) + groupBits(bestB, right);
+      for (const [step, rad] of [[8, COARSE_STEP], [2, 6], [1, 1]]) {
+        const lo = Math.max(left + 1, bestB - rad), hi = Math.min(right - 1, bestB + rad);
+        for (let cand = lo; cand <= hi; cand += step) {
+          const c = groupBits(left, cand) + groupBits(cand, right);
+          if (c < bestCost) { bestCost = c; bestB = cand; changed = true; }
+        }
+      }
+      bounds[k] = bestB;
+    }
+    if (pass === 0) {
+      const nextBounds = [bounds[0]];
+      for (let k = 0; k < bounds.length - 1; k++) {
+        const a = bounds[k], b = bounds[k + 1];
+        if (b - a >= 4) {
+          const unsplitCost = groupBits(a, b);
+          const stride = Math.max(2, (b - a) >> 3);
+          let bestMid = -1, bestSplitCost = Infinity;
+          for (let mid = a + stride; mid <= b - stride; mid += stride) {
+            const c = groupBits(a, mid) + groupBits(mid, b);
+            if (c < bestSplitCost) { bestSplitCost = c; bestMid = mid; }
+          }
+          if (bestMid !== -1) {
+            for (const [step, rad] of [[2, stride], [1, 1]]) {
+              const lo = Math.max(a + 1, bestMid - rad), hi = Math.min(b - 1, bestMid + rad);
+              for (let cand = lo; cand <= hi; cand += step) {
+                const c = groupBits(a, cand) + groupBits(cand, b);
+                if (c < bestSplitCost) { bestSplitCost = c; bestMid = cand; }
+              }
+            }
+            if (bestSplitCost < unsplitCost) {
+              nextBounds.push(bestMid);
+              changed = true;
+            }
+          }
+        }
+        nextBounds.push(b);
+      }
+      bounds = nextBounds;
+    }
+    // Check if any two adjacent blocks can be merged profitably.
+    for (let k = 1; k < bounds.length - 1; k++) {
+      const left = bounds[k - 1], mid = bounds[k], right = bounds[k + 1];
+      if (groupBits(left, right) <= groupBits(left, mid) + groupBits(mid, right)) {
+        bounds.splice(k, 1);
+        k--;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  for (let k = 0; k < bounds.length - 1; k++) {
+    const first = bounds[k], after = bounds[k + 1];
+    const group = planGroup(first, after);
     const start = boundary[first], end = boundary[after];
     const last = after === segmentCount;
     if (group.dynamic) emitDynamicRange(bw, last, group.plan, group.ll, group.dl, start, end, allSyms, allDists, allLx, allDx);
@@ -933,59 +1185,138 @@ function filterFixed(samples, bpp, type) {
 }
 
 // Repeated scanlines and smooth gradients benefit from different predictors.
-function repeatAwareRows(versions, rowLen, bpp) {
+function repeatAwareRows(versions, rowLen, bpp, needAll) {
   const flat = new Uint8Array(rowLen * H);
   const gradient = new Uint8Array(rowLen * H);
+  const allRun = needAll ? new Uint8Array(rowLen * H) : null;
   const seen = new Int32Array(256);
+  const upThresh = needAll ? 8 : 0;
   const score = (raw, y, filter) => {
-    let changes = 0, nonzero = 0, distinct = 0;
+    let changes = bpp, nonzero = 0, distinct = 0;
     const first = rowLen * y + 1, end = rowLen * (y + 1);
-    const stamp = y * 3 + filter + 1;
-    for (let i = first; i < end; i++) {
+    const stamp = y * 6 + filter + 1;
+    for (let i = first; i < first + bpp; i++) {
       const v = raw[i];
       if (v) nonzero++;
-      if (i < first + bpp || v !== raw[i - bpp]) changes++;
+      if (seen[v] !== stamp) { seen[v] = stamp; distinct++; }
+    }
+    for (let i = first + bpp; i < end; i++) {
+      const v = raw[i];
+      if (v) nonzero++;
+      if (v !== raw[i - bpp]) changes++;
       if (seen[v] !== stamp) { seen[v] = stamp; distinct++; }
     }
     return { nonzero, cost: changes + nonzero * 0.002 + distinct * 0.8 };
   };
   for (let y = 0; y < H; y++) {
-    const up = score(versions[2], y, 2);
     const sub = score(versions[1], y, 1);
+    const up = score(versions[2], y, 2);
     const first = y * rowLen, end = first + rowLen;
-    flat.set(versions[up.nonzero === 0 ? 2 : 0].subarray(first, end), first);
+    flat.set(versions[up.nonzero <= upThresh ? 2 : 0].subarray(first, end), first);
     gradient.set(versions[up.cost < sub.cost ? 2 : 1].subarray(first, end), first);
+    if (needAll) {
+      const none = score(versions[0], y, 0);
+      const avg = score(versions[3], y, 3);
+      const pae = score(versions[4], y, 4);
+      const costs = [none.cost, sub.cost, up.cost, avg.cost, pae.cost];
+      let bestT = 0;
+      for (let t = 1; t < 5; t++) if (costs[t] < costs[bestT]) bestT = t;
+      allRun.set(versions[bestT].subarray(first, end), first);
+    }
   }
-  return [flat, gradient];
+  return [flat, gradient, allRun];
 }
 
-// Price each candidate band, then guard against losing cross-band matches.
-function chooseFiltered(samples, bpp) {
+// Price each candidate band with cross-band dictionary context and smoothed DP,
+// deduplicating identical band filterings and guarding with best whole-image candidate.
+function chooseFiltered(samples, bpp, colourType) {
   const stride = W * bpp;
   const rowLen = stride + 1;
   const versions = [0, 1, 2, 3, 4].map((t) => filterFixed(samples, bpp, t));
-  versions.push(filterImage(versions, bpp)); // entropy-adaptive candidate
-  versions.push(...repeatAwareRows(versions, rowLen, bpp));
+  const v5 = filterImage(versions, bpp);
+  versions.push(v5); // 5: global entropy-adaptive candidate
+  const needExtra = colourType !== 3;
+  const [flat, gradient, allRun] = repeatAwareRows(versions, rowLen, bpp, needExtra);
+  versions.push(flat, gradient); // 6: flat, 7: gradient
+  if (needExtra) {
+    versions.push(allRun, filterImageLocalRun(versions, v5, bpp)); // 8: allRun, 9: localRun
+  }
+
   const nbands = Math.ceil(H / BAND_ROWS);
   const bandSum = new Float64Array(versions.length);
+  const bandPrices = Array.from({ length: nbands }, () => new Float64Array(versions.length).fill(1e9));
+  const canon = Array.from({ length: nbands }, () => new Int32Array(versions.length));
+  const greedyPath = new Int32Array(nbands);
   const raw = new Uint8Array(H * rowLen);
+  const dictBytes = bpp === 1 ? 32768 : rowLen;
+
   for (let b = 0; b < nbands; b++) {
     const y0 = b * BAND_ROWS, y1 = Math.min(H, y0 + BAND_ROWS);
+    const dict = b > 0 ? raw.subarray(Math.max(0, y0 * rowLen - dictBytes), y0 * rowLen) : undefined;
     let best = Infinity, bestT = 0;
     for (let t = 0; t < versions.length; t++) {
-      const s = deflateSync(versions[t].subarray(y0 * rowLen, y1 * rowLen), { level: FILTER_LEVEL }).length;
+      if (t === 3 || (bpp >= 3 && t === 6)) { bandSum[t] = 1e9; canon[b][t] = t; continue; }
+      let dupT = -1;
+      for (let t2 = 0; t2 < t; t2++) {
+        if (t2 === 3 || (bpp >= 3 && t2 === 6)) continue;
+        let same = true;
+        for (let y = y0; y < y1; y++) {
+          if (versions[t][y * rowLen] !== versions[t2][y * rowLen]) { same = false; break; }
+        }
+        if (same) { dupT = t2; break; }
+      }
+      canon[b][t] = dupT !== -1 ? dupT : t;
+      const s = dupT !== -1
+        ? bandPrices[b][dupT]
+        : deflateSync(versions[t].subarray(y0 * rowLen, y1 * rowLen), dict ? { level: FILTER_LEVEL, dictionary: dict } : { level: FILTER_LEVEL }).length;
+      bandPrices[b][t] = s;
       bandSum[t] += s;
       if (s < best) { best = s; bestT = t; }
     }
+    greedyPath[b] = canon[b][bestT];
     raw.set(versions[bestT].subarray(y0 * rowLen, y1 * rowLen), y0 * rowLen);
   }
-  // Guard against the band proxy's blind spot (it ignores cross-band matches):
-  // keep the best whole-image version if it is smaller under the same zlib proxy. The best
-  // whole version is the one with the smallest band-sum (no extra work).
   let bestWholeT = 0;
   for (let t = 1; t < versions.length; t++) if (bandSum[t] < bandSum[bestWholeT]) bestWholeT = t;
-  if (deflateSync(raw, { level: FILTER_LEVEL }).length > deflateSync(versions[bestWholeT], { level: FILTER_LEVEL }).length) return versions[bestWholeT];
-  return raw;
+  let bestCandidate = raw;
+  let bestLen = deflateSync(raw, { level: FILTER_LEVEL }).length;
+
+  // Viterbi DP across bands with switch penalty to prevent noisy cross-band switching.
+  const dp = new Float64Array(versions.length);
+  const back = Array.from({ length: nbands }, () => new Int32Array(versions.length));
+  for (let t = 0; t < versions.length; t++) dp[t] = bandPrices[0][t];
+  for (let b = 1; b < nbands; b++) {
+    const nextDp = new Float64Array(versions.length).fill(Infinity);
+    for (let t = 0; t < versions.length; t++) {
+      for (let p = 0; p < versions.length; p++) {
+        const c = dp[p] + bandPrices[b][t] + (t === p ? 0 : 14);
+        if (c < nextDp[t]) { nextDp[t] = c; back[b][t] = p; }
+      }
+    }
+    dp.set(nextDp);
+  }
+  let endT = 0;
+  for (let t = 1; t < versions.length; t++) if (dp[t] < dp[endT]) endT = t;
+  const path = new Int32Array(nbands);
+  path[nbands - 1] = endT;
+  for (let b = nbands - 1; b > 0; b--) path[b - 1] = back[b][path[b]];
+  const sameAsGreedy = path.every((t, b) => canon[b][t] === greedyPath[b]);
+  const sameAsWhole = path.every((t, b) => canon[b][t] === canon[b][bestWholeT]);
+  if (!sameAsGreedy && !sameAsWhole) {
+    const rawSmooth = new Uint8Array(H * rowLen);
+    for (let b = 0; b < nbands; b++) {
+      const y0 = b * BAND_ROWS, y1 = Math.min(H, y0 + BAND_ROWS);
+      rawSmooth.set(versions[path[b]].subarray(y0 * rowLen, y1 * rowLen), y0 * rowLen);
+    }
+    const smoothLen = deflateSync(rawSmooth, { level: FILTER_LEVEL }).length;
+    if (smoothLen < bestLen) { bestLen = smoothLen; bestCandidate = rawSmooth; }
+  }
+  if (!greedyPath.every((t, b) => t === canon[b][bestWholeT])) {
+    const wholeLen = deflateSync(versions[bestWholeT], { level: FILTER_LEVEL }).length;
+    // Account for zlib proxy's fixed-block overhead at band transitions vs our 500B boundary DP.
+    if (wholeLen + 24 < bestLen) { bestLen = wholeLen; bestCandidate = versions[bestWholeT]; }
+  }
+  return bestCandidate;
 }
 
 function main() {
@@ -993,7 +1324,7 @@ function main() {
     const inPath = join(INPUT, id, 'image.png');
     const rgba = decodeInput(readFileSync(inPath));
     const img = reduce(rgba);
-    const raw = chooseFiltered(img.samples, img.bpp);
+    const raw = chooseFiltered(img.samples, img.bpp, img.colourType);
     const png = writePng(img, deflate(raw));
     const dir = join(OUTPUT, id);
     mkdirSync(dir, { recursive: true });
