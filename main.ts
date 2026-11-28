@@ -14,11 +14,11 @@ const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const BLOCK = 120000;       // raw bytes sharing a parse cost model
-const SPLIT_UNIT = 10000;   // spacing for candidate Huffman block boundaries
-const MAX_GROUP = 28;       // maximum segments priced together
-const ITERATIONS = 4;
+const SPLIT_UNIT = 20000;   // spacing for candidate Huffman block boundaries
+const MAX_GROUP = 14;       // maximum segments priced together
+const ITERATIONS = 2;
 const BAND_ROWS = 45;
-const FILTER_LEVEL = 9;
+const FILTER_LEVEL = 6;
 const MAX_DIST = 32768;
 
 // ---------------- CRC-32 / Adler-32 ----------------
@@ -372,7 +372,7 @@ class BitWriter {
 }
 
 // ---------------- LZ77 parse ----------------
-const PREFIX_LENGTHS = [3, 4, 6, 9, 14, 22, 32, 48, 72, 108, 160, 216, 258];
+const PREFIX_LENGTHS = [3, 4, 6, 9, 14, 22, 36, 60, 100, 170, 258];
 const MATCH_SLOTS = 8;
 const COST_UNIT = 32;
 
@@ -407,7 +407,7 @@ function matchIndex(data, start, end) {
       const limit = Math.min(258, end - p);
       if (i >= 0 && longest[i] < limit) {
         let q = previous;
-        for (let trial = 0; trial < 4 && q >= 0 && p - q <= MAX_DIST; trial++) {
+        for (let trial = 0; trial < 3 && q >= 0 && p - q <= MAX_DIST; trial++) {
           const distance = p - q;
           if (distance !== lastDistance[i] &&
               (longest[i] < 3 || data[q + longest[i]] === data[p + longest[i]])) {
