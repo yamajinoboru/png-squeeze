@@ -13,9 +13,9 @@ const H = 720;
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const BLOCK = 120000;       // raw bytes sharing a parse cost model
-const SPLIT_UNIT = 20000;   // spacing for candidate Huffman block boundaries
-const MAX_GROUP = 14;       // maximum segments priced together
+const BLOCK = 240000;       // raw bytes sharing a parse cost model
+const SPLIT_UNIT = 15000;   // spacing for candidate Huffman block boundaries
+const MAX_GROUP = 20;       // maximum segments priced together
 const ITERATIONS = 2;
 const BAND_ROWS = 45;
 const FILTER_LEVEL = 6;
@@ -187,40 +187,33 @@ function costTable(freq, total) {
   return c;
 }
 
-function filterImage(samples, bpp) {
+function filterImage(versions, bpp) {
   const stride = W * bpp;
+  const rowLen = stride + 1;
   const raw = new Uint8Array(H * (stride + 1));
-  const row = new Uint8Array(stride);
   // Pass A: fixed Paeth -> global byte frequencies.
   const freq = new Uint32Array(256);
   for (let y = 0; y < H; y++) {
-    const cur = samples.subarray(y * stride, (y + 1) * stride);
-    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
-    filterRow(4, cur, prev, bpp, row);
-    for (let i = 0; i < stride; i++) freq[row[i]]++;
-    raw[y * (stride + 1)] = 4;
-    raw.set(row, y * (stride + 1) + 1);
+    const first = y * rowLen + 1;
+    for (let i = 0; i < stride; i++) freq[versions[4][first + i]]++;
   }
   // Passes B/C: per-row entropy choice, then re-estimate and re-choose once.
-  const trials = [new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride)];
   for (let pass = 0; pass < 2; pass++) {
     const cost = costTable(freq, H * stride);
     freq.fill(0);
     for (let y = 0; y < H; y++) {
-      const cur = samples.subarray(y * stride, (y + 1) * stride);
-      const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+      const first = y * rowLen + 1;
       let best = 0, bestCost = Infinity;
       for (let t = 0; t < 5; t++) {
-        filterRow(t, cur, prev, bpp, trials[t]);
         let s = 0;
-        const tr = trials[t];
-        for (let i = 0; i < stride; i++) s += cost[tr[i]];
+        const candidate = versions[t];
+        for (let i = 0; i < stride; i++) s += cost[candidate[first + i]];
         if (s < bestCost) { bestCost = s; best = t; }
       }
       raw[y * (stride + 1)] = best;
-      const chosen = trials[best];
-      raw.set(chosen, y * (stride + 1) + 1);
-      for (let i = 0; i < stride; i++) freq[chosen[i]]++;
+      const chosen = versions[best];
+      raw.set(chosen.subarray(first, first + stride), first);
+      for (let i = 0; i < stride; i++) freq[chosen[first + i]]++;
     }
   }
   return raw;
@@ -254,18 +247,24 @@ for (let i = 280; i < 288; i++) FIXED_LIT_LEN[i] = 8;
 // ---------------- Huffman: length-limited code lengths ----------------
 // freq: array-like counts. Returns Uint8Array of lengths (0 = unused), all <= maxBits,
 // Kraft-complete when >= 2 symbols are used (single symbol gets length 1).
-function buildLengths(freq, maxBits) {
+const BUILD_SYMS: number[] = [];
+const BUILD_PARENT = new Int32Array(576);
+const BUILD_WEIGHT = new Float64Array(576);
+const BUILD_DEPTH = new Uint16Array(576);
+const BUILD_BL_COUNT = new Int32Array(290);
+function buildLengths(freq, maxBits, lengths) {
   const n = freq.length;
-  const lengths = new Uint8Array(n);
-  const syms = [];
+  lengths.fill(0);
+  const syms = BUILD_SYMS;
+  syms.length = 0;
   for (let i = 0; i < n; i++) if (freq[i] > 0) syms.push(i);
   const count = syms.length;
   if (count === 0) return lengths;
   if (count === 1) { lengths[syms[0]] = 1; return lengths; }
   syms.sort((a, b) => freq[a] - freq[b] || a - b);
   // Huffman tree, two-queue method. Leaves 0..count-1, internals count..2*count-2.
-  const parent = new Int32Array(2 * count).fill(-1);
-  const weight = new Float64Array(2 * count);
+  const parent = BUILD_PARENT;
+  const weight = BUILD_WEIGHT;
   for (let i = 0; i < count; i++) weight[i] = freq[syms[i]];
   let li = 0, qi = 0, next = count;
   const takeMin = () => {
@@ -279,16 +278,19 @@ function buildLengths(freq, maxBits) {
     next++;
   }
   const root = 2 * count - 2;
-  const depth = new Uint16Array(2 * count);
+  const depth = BUILD_DEPTH;
+  // Each parent has a higher index than its children.
+  depth[root] = 0;
+  const blCount = BUILD_BL_COUNT;
+  blCount.fill(0);
   let maxLen = 0;
-  for (let i = 0; i < count; i++) {
-    let d = 0, node = i;
-    while (node !== root) { node = parent[node]; d++; }
-    depth[i] = d;
-    if (d > maxLen) maxLen = d;
+  for (let i = root - 1; i >= 0; i--) {
+    const d = depth[i] = depth[parent[i]] + 1;
+    if (i < count) {
+      blCount[d]++;
+      if (d > maxLen) maxLen = d;
+    }
   }
-  const blCount = new Int32Array(Math.max(maxLen, maxBits) + 2);
-  for (let i = 0; i < count; i++) blCount[depth[i]]++;
   // Cap lengths at maxBits; fix the Kraft sum to exactly 2^maxBits units.
   let over = 0;
   for (let l = maxBits + 1; l <= maxLen; l++) { over += blCount[l]; blCount[l] = 0; }
@@ -305,10 +307,19 @@ function buildLengths(freq, maxBits) {
     kraft -= 1;
   }
   // Assign shortest lengths to highest frequencies (optimal for this profile).
-  const order = syms.slice().sort((a, b) => freq[b] - freq[a] || a - b);
-  let p = 0;
+  // Visit equal-frequency runs from high to low, but keep symbol IDs
+  // ascending inside each run, including ties split across code lengths.
+  let first = count, after = count, pos = count;
   for (let l = 1; l <= maxBits; l++) {
-    for (let k = 0; k < blCount[l]; k++) lengths[order[p++]] = l;
+    for (let k = 0; k < blCount[l]; k++) {
+      if (pos === after) {
+        after = first;
+        const f = freq[syms[--first]];
+        while (first > 0 && freq[syms[first - 1]] === f) first--;
+        pos = first;
+      }
+      lengths[syms[pos++]] = l;
+    }
   }
   return lengths;
 }
@@ -340,6 +351,8 @@ function revCodes(lengths) {
   for (let i = 0; i < lengths.length; i++) out[i] = revBits(codes[i], lengths[i]);
   return out;
 }
+const FIXED_LIT_CODES = revCodes(FIXED_LIT_LEN);
+const FIXED_DIST_CODES = revCodes(FIXED_DIST_LEN);
 
 // ---------------- Bit writer (LSB-first) ----------------
 class BitWriter {
@@ -372,49 +385,76 @@ class BitWriter {
 }
 
 // ---------------- LZ77 parse ----------------
-const PREFIX_LENGTHS = [3, 4, 6, 9, 14, 22, 36, 60, 100, 170, 258];
-const MATCH_SLOTS = 8;
+const PREFIX_LENGTHS = [3,4,6,9,14,22,32,48,72,108,160,216,258];
+const MATCH_SLOTS = 12;
 const COST_UNIT = 32;
+const PREFIX_POWERS = PREFIX_LENGTHS.map((width) => {
+  let power = 1;
+  for (let i = 0; i < width; i++) power = Math.imul(power, 0x1e35a7bd);
+  return power;
+});
+
+const matchScratch = {
+  prefix: new Uint32Array(BLOCK + MAX_DIST + 1),
+  longest: new Uint16Array(BLOCK),
+  lastDistance: new Uint16Array(BLOCK),
+  list: new Uint32Array(BLOCK * MATCH_SLOTS),
+  counts: new Uint8Array(BLOCK + 1),
+  links: new Int32Array(MAX_DIST),
+  verifiedEnd: new Int32Array(MAX_DIST + 1),
+  head: new Int32Array(1 << 17),
+};
+let nextMatchOrigin = 1;
 
 // Hashes propose matches. Only byte comparisons establish their lengths.
 function matchIndex(data, start, end) {
   const count = end - start;
   const base = Math.max(0, start - MAX_DIST);
   const multiplier = 0x1e35a7bd;
-  const prefix = new Uint32Array(end - base + 1);
+  const { prefix, longest, lastDistance, list, counts, links, verifiedEnd, head } = matchScratch;
   for (let p = base; p < end; p++) {
     prefix[p - base + 1] = Math.imul(prefix[p - base], multiplier) + data[p] + 1;
   }
 
-  const longest = new Uint16Array(count);
-  const lastDistance = new Uint16Array(count);
-  const list = new Uint32Array(count * MATCH_SLOTS);
-  const counts = new Uint8Array(count);
-  const links = new Int32Array(MAX_DIST);
-  const verifiedEnd = new Int32Array(MAX_DIST + 1);
-  const head = new Int32Array(1 << 17);
-  for (const width of PREFIX_LENGTHS) {
-    head.fill(-1);
-    verifiedEnd.fill(0);
-    let power = 1;
-    for (let i = 0; i < width; i++) power = Math.imul(power, multiplier);
-    for (let p = base; p + width <= end; p++) {
+  longest.fill(0, 0, count);
+  lastDistance.fill(0, 0, count);
+  counts.fill(0, 0, count + 1);
+  let last = end - 1;
+  for (let widthIndex = 0; widthIndex < PREFIX_LENGTHS.length; widthIndex++) {
+    const width = PREFIX_LENGTHS[widthIndex];
+    // Wider prefixes cannot visit the discarded tail. A position already
+    // matched to its limit cannot contribute a new candidate of its own.
+    last = Math.min(last, end - width);
+    while (last >= start && longest[last - start] === Math.min(258, end - last)) last--;
+    if (last < start) break;
+
+    // Disjoint coordinate ranges make stale heads negative and stale
+    // verification endpoints smaller than p without clearing either table.
+    if (nextMatchOrigin + end > 0x7fffffff) {
+      head.fill(0);
+      verifiedEnd.fill(0);
+      nextMatchOrigin = 1;
+    }
+    const origin = nextMatchOrigin;
+    nextMatchOrigin += end + 1;
+    const power = PREFIX_POWERS[widthIndex];
+    for (let p = base; p <= last; p++) {
       const hash = prefix[p - base + width] - Math.imul(prefix[p - base], power);
       const slot = (hash ^ (hash >>> 17)) & (head.length - 1);
-      const previous = head[slot];
-      head[slot] = p;
+      const previous = head[slot] - origin;
+      head[slot] = p + origin;
       const i = p - start;
       const limit = Math.min(258, end - p);
       if (i >= 0 && longest[i] < limit) {
         let q = previous;
-        for (let trial = 0; trial < 3 && q >= 0 && p - q <= MAX_DIST; trial++) {
+        for (let trial = 0; trial < 4 && q >= 0 && p - q <= MAX_DIST; trial++) {
           const distance = p - q;
           if (distance !== lastDistance[i] &&
               (longest[i] < 3 || data[q + longest[i]] === data[p + longest[i]])) {
             // Earlier comparisons at this distance can cover most of a flat run.
-            let length = Math.max(0, verifiedEnd[distance] - p);
+            let length = Math.max(0, verifiedEnd[distance] - origin - p);
             while (length < limit && data[p + length] === data[q + length]) length++;
-            verifiedEnd[distance] = p + length;
+            verifiedEnd[distance] = origin + p + length;
             if (length >= 3 && length > longest[i]) {
               const offset = i * MATCH_SLOTS;
               let used = counts[i];
@@ -434,21 +474,61 @@ function matchIndex(data, start, end) {
       links[p & (MAX_DIST - 1)] = previous;
     }
   }
-  return { list, counts };
+  return matchScratch;
 }
 
-function entropyCosts(freq) {
+// Blocks and refinement passes run sequentially. Only the DP padding must
+// start at zero: active entries are overwritten in reverse position order.
+const parseScratch = {
+  cost: new Int32Array(BLOCK + 258),
+  chosenLength: new Uint16Array(BLOCK),
+  chosenDistance: new Uint16Array(BLOCK),
+  span: Array.from({ length: 8 }, () => new Uint8Array(BLOCK + 258)),
+  lengthBits: new Uint16Array(LEN_BASE.length),
+  distanceBits: new Uint16Array(MAX_DIST + 1),
+  ranges: Array.from({ length: 28 }, () => ({ lo: 0, hi: 0, bits: 0 })),
+  groupAt: new Uint8Array(259),
+  spanLevels: new Uint8Array(Math.ceil(BLOCK / 256) + 1),
+};
+const seedLit = new Uint32Array(288), seedDist = new Uint32Array(30);
+const modelLit = [new Uint16Array(288), new Uint16Array(288)];
+const modelDist = [new Uint16Array(30), new Uint16Array(30)];
+
+// Bound the suffix table work once per block. A short-length query at i
+// covers at most [i+3, i+257], including all subranges used to build it.
+function prepareSpanLevels(matches, n) {
+  const { list, counts } = matches;
+  const levels = parseScratch.spanLevels;
+  levels.fill(0);
+  for (let start = 0; start < n; start += 256) {
+    const end = Math.min(start + 256, n);
+    let longest = 2;
+    for (let i = start; i < end && longest < 130; i++) {
+      const used = counts[i];
+      if (used) longest = Math.max(longest, list[i * MATCH_SLOTS + used - 1] >>> 16);
+    }
+    // 130 is the first match with a 128-element short-length range.
+    const level = 31 - Math.clz32(Math.max(1, Math.min(longest, 257) - 2));
+    const page = start >>> 8;
+    // Non-singleton subranges start no later than i+256.
+    levels[page] = Math.max(levels[page], level);
+    levels[page + 1] = level;
+  }
+}
+
+function entropyCosts(freq, out) {
   let total = 0;
   for (const f of freq) total += f;
-  return Uint16Array.from(freq, f =>
-    Math.round(COST_UNIT * Math.max(0.2, Math.log2(Math.max(1, total) / (f || 0.5)))));
+  for (let i = 0; i < freq.length; i++) {
+    out[i] = Math.round(COST_UNIT * Math.max(0.2, Math.log2(Math.max(1, total) / (freq[i] || 0.5))));
+  }
+  return out;
 }
 
 // Seed the model with a cheap lazy parse so even the first shortest-path
 // pass has a local estimate for the cost of literals and distances.
 function initialCosts(data, start, end, matches) {
-  const lit = new Uint32Array(288);
-  const dist = new Uint32Array(30);
+  const lit = seedLit.fill(0), dist = seedDist.fill(0);
   const { list, counts } = matches;
   for (let i = 0; i < end - start;) {
     let length = 0, distance = 0;
@@ -472,29 +552,34 @@ function initialCosts(data, start, end, matches) {
     }
   }
   lit[256] = 1;
-  return [entropyCosts(lit), entropyCosts(dist)];
+  return [entropyCosts(lit, modelLit[0]), entropyCosts(dist, modelDist[0])];
 }
 
 function parseReverse(data, start, end, matches, litCost, distCost, syms, dists, lx, dx, freqLit, freqDist) {
   const n = end - start;
-  const cost = new Int32Array(n + 258);
-  const chosenLength = new Uint16Array(n);
-  const chosenDistance = new Uint16Array(n);
-  const lengthBits = Uint16Array.from(LEN_EXT, (extra, s) => litCost[257 + s] + COST_UNIT * extra);
-  const distanceBits = new Uint16Array(MAX_DIST + 1);
-  for (let d = 1; d <= MAX_DIST; d++) distanceBits[d] = distCost[DIST_SYM[d]] + COST_UNIT * DIST_SYM_EXT[d];
-  const ranges = [];
-  for (let s = 0; s < 28; s++) {
-    const lo = LEN_BASE[s], hi = LEN_BASE[s + 1] - 1;
-    const last = ranges.at(-1);
-    if (last && last.bits === lengthBits[s]) last.hi = hi;
-    else ranges.push({ lo, hi, bits: lengthBits[s] });
+  const { cost, chosenLength, chosenDistance, lengthBits, distanceBits, ranges, groupAt, span } = parseScratch;
+  cost.fill(0, n, n + 258);
+  for (let j = 1; j < span.length; j++) span[j].fill(0, n, n + 258);
+  for (let s = 0; s < DIST_BASE.length; s++) {
+    distanceBits.fill(distCost[s] + COST_UNIT * DIST_EXT[s], DIST_BASE[s], DIST_BASE[s + 1]);
   }
-  const minShortCost = Math.min(...lengthBits.subarray(0, 28));
+  let rangeCount = 0, minShortCost = Infinity;
+  for (let s = 0; s < LEN_BASE.length; s++) {
+    const bits = lengthBits[s] = litCost[257 + s] + COST_UNIT * LEN_EXT[s];
+    if (s === 28) break; // Length 258 is priced separately.
+    const lo = LEN_BASE[s], hi = LEN_BASE[s + 1] - 1;
+    if (rangeCount === 0 || ranges[rangeCount - 1].bits !== bits) {
+      const group = ranges[rangeCount++];
+      group.lo = lo;
+      group.bits = bits;
+    }
+    ranges[rangeCount - 1].hi = hi;
+    groupAt.fill(rangeCount - 1, lo, hi + 1);
+    minShortCost = Math.min(minShortCost, bits);
+  }
 
   // In a range of equal-priced lengths only the cheapest suffix matters.
   // Two overlapping power-of-two ranges answer that minimum in constant time.
-  const span = Array.from({ length: 8 }, () => new Uint8Array(n + 258));
   function cheapestSuffix(lo, hi) {
     const level = 31 - Math.clz32(hi - lo + 1);
     const tab = span[level];
@@ -523,12 +608,18 @@ function parseReverse(data, start, end, matches, litCost, distCost, syms, dists,
         upper = 257;
       }
       if (upper < lower) continue;
-      const bound = cost[cheapestSuffix(i + lower, i + upper)] + distancePrice + minShortCost;
+      const cheapest = cheapestSuffix(i + lower, i + upper);
+      const bound = cost[cheapest] + distancePrice + minShortCost;
       if (bound >= best) continue;
-      for (const group of ranges) {
-        if (group.lo > upper) break;
+      const firstGroup = groupAt[lower], lastGroup = groupAt[upper];
+      if (firstGroup === lastGroup) {
+        const candidate = cost[cheapest] + ranges[firstGroup].bits + distancePrice;
+        if (candidate < best) { best = candidate; bestLength = cheapest - i; bestDistance = distance; }
+        continue;
+      }
+      for (let g = firstGroup; g <= lastGroup; g++) {
+        const group = ranges[g];
         const lo = Math.max(lower, group.lo), hi = Math.min(upper, group.hi);
-        if (lo > hi) continue;
         const suffix = cheapestSuffix(i + lo, i + hi);
         const candidate = cost[suffix] + group.bits + distancePrice;
         if (candidate < best) {
@@ -541,10 +632,13 @@ function parseReverse(data, start, end, matches, litCost, distCost, syms, dists,
     cost[i] = best;
     chosenLength[i] = bestLength;
     chosenDistance[i] = bestDistance;
-    for (let j = 1; j < span.length; j++) {
+    let a = 0; // Left minimum from the previous level at this position.
+    const levels = parseScratch.spanLevels[i >>> 8];
+    for (let j = 1; j <= levels; j++) {
       const half = 1 << (j - 1);
-      const a = span[j - 1][i], b = half + span[j - 1][i + half];
-      span[j][i] = cost[i + a] < cost[i + b] ? a : b;
+      const b = half + span[j - 1][i + half];
+      a = cost[i + a] < cost[i + b] ? a : b;
+      span[j][i] = a;
     }
   }
 
@@ -574,8 +668,15 @@ function parseReverse(data, start, end, matches, litCost, distCost, syms, dists,
 const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 // RLE-encode the concatenated lit+dist code lengths; returns tokens [sym, extra, extraBits].
+const RLE_TOKENS = new Uint8Array((288 + 30) * 3);
 function rleLengths(lengths) {
-  const tokens = [];
+  const tokens = RLE_TOKENS;
+  let written = 0;
+  function append(symbol, extra, bits) {
+    tokens[written++] = symbol;
+    tokens[written++] = extra;
+    tokens[written++] = bits;
+  }
   let i = 0;
   while (i < lengths.length) {
     const v = lengths[i];
@@ -583,37 +684,40 @@ function rleLengths(lengths) {
     while (i + run < lengths.length && lengths[i + run] === v) run++;
     if (v === 0) {
       let r = run;
-      while (r >= 11) { const take = Math.min(r, 138); tokens.push([18, take - 11, 7]); r -= take; }
-      if (r >= 3) { tokens.push([17, r - 3, 3]); r = 0; }
-      while (r > 0) { tokens.push([0, 0, 0]); r--; }
+      while (r >= 11) { const take = Math.min(r, 138); append(18, take - 11, 7); r -= take; }
+      if (r >= 3) { append(17, r - 3, 3); r = 0; }
+      while (r > 0) { append(0, 0, 0); r--; }
     } else {
-      tokens.push([v, 0, 0]);
+      append(v, 0, 0);
       let r = run - 1;
-      while (r >= 3) { const take = Math.min(r, 6); tokens.push([16, take - 3, 2]); r -= take; }
-      while (r > 0) { tokens.push([v, 0, 0]); r--; }
+      while (r >= 3) { const take = Math.min(r, 6); append(16, take - 3, 2); r -= take; }
+      while (r > 0) { append(v, 0, 0); r--; }
     }
     i += run;
   }
-  return tokens;
+  return tokens.subarray(0, written);
 }
 
 // Exact bit cost of emitting items with the given dynamic lengths, including header.
+const DYNAMIC_ALL_LENGTHS = new Uint8Array(318);
+const DYNAMIC_CL_FREQ = new Uint32Array(19);
 function dynamicPlanFromFreq(litLen, distLen, freqLit, freqDist) {
   let litCount = 257;
   for (let i = 287; i >= 257; i--) if (litLen[i]) { litCount = i + 1; break; }
   let distCount = 1;
   for (let i = 29; i >= 1; i--) if (distLen[i]) { distCount = i + 1; break; }
-  const all = new Uint8Array(litCount + distCount);
+  const all = DYNAMIC_ALL_LENGTHS;
   all.set(litLen.subarray(0, litCount));
   all.set(distLen.subarray(0, distCount), litCount);
-  const tokens = rleLengths(all);
-  const clFreq = new Uint32Array(19);
-  for (const [sym] of tokens) clFreq[sym]++;
-  const clLen = buildLengths(clFreq, 7);
+  const tokens = rleLengths(all.subarray(0, litCount + distCount));
+  const clFreq = DYNAMIC_CL_FREQ;
+  clFreq.fill(0);
+  for (let i = 0; i < tokens.length; i += 3) clFreq[tokens[i]]++;
+  const clLen = buildLengths(clFreq, 7, PLAN_CL_LENGTHS);
   let hclen = 4;
   for (let i = 18; i >= 4; i--) if (clLen[CL_ORDER[i]]) { hclen = i + 1; break; }
   let bits = 3 + 5 + 5 + 4 + 3 * hclen;
-  for (const [sym, , extraBits] of tokens) bits += clLen[sym] + extraBits;
+  for (let i = 0; i < tokens.length; i += 3) bits += clLen[tokens[i]] + tokens[i + 2];
   for (let i = 0; i < 286; i++) if (freqLit[i]) bits += freqLit[i] * litLen[i];
   for (let i = 0; i < 30; i++) if (freqDist[i]) bits += freqDist[i] * distLen[i];
   for (let i = 257; i <= 285; i++) bits += freqLit[i] * LEN_EXT[i - 257];
@@ -629,7 +733,8 @@ function emitDynamicRange(bw, isLast, plan, litLen, distLen, start, end, syms, d
   bw.writeBits(plan.distCount - 1, 5);
   bw.writeBits(plan.hclen - 4, 4);
   for (let i = 0; i < plan.hclen; i++) bw.writeBits(plan.clLen[CL_ORDER[i]], 3);
-  for (const [sym, extra, extraBits] of plan.tokens) {
+  for (let i = 0; i < plan.tokens.length; i += 3) {
+    const sym = plan.tokens[i], extra = plan.tokens[i + 1], extraBits = plan.tokens[i + 2];
     bw.writeBits(clCodes[sym], plan.clLen[sym]);
     if (extraBits) bw.writeBits(extra, extraBits);
   }
@@ -647,7 +752,7 @@ function emitDynamicRange(bw, isLast, plan, litLen, distLen, start, end, syms, d
 }
 
 function emitFixedRange(bw, isLast, start, end, syms, dists, lx, dx) {
-  const litCodes = revCodes(FIXED_LIT_LEN), distCodes = revCodes(FIXED_DIST_LEN);
+  const litCodes = FIXED_LIT_CODES, distCodes = FIXED_DIST_CODES;
   bw.writeBits(isLast ? 1 : 0, 1);
   bw.writeBits(1, 2);
   for (let i = start; i < end; i++) {
@@ -663,8 +768,12 @@ function emitFixedRange(bw, isLast, start, end, syms, dists, lx, dx) {
   bw.writeBits(litCodes[256], FIXED_LIT_LEN[256]);
 }
 
+// Each plan is priced or emitted before another plan is built.
+const PLAN_LIT_LENGTHS = new Uint8Array(288);
+const PLAN_DIST_LENGTHS = new Uint8Array(30);
+const PLAN_CL_LENGTHS = new Uint8Array(19);
 function blockPlan(freqL, freqD) {
-  const ll = buildLengths(freqL, 15), dl = buildLengths(freqD, 15);
+  const ll = buildLengths(freqL, 15, PLAN_LIT_LENGTHS), dl = buildLengths(freqD, 15, PLAN_DIST_LENGTHS);
   if (!dl.some((v) => v)) dl[0] = 1;
   const plan = dynamicPlanFromFreq(ll, dl, freqL, freqD);
   let fixedBits = 3;
@@ -704,9 +813,11 @@ function deflate(data) {
   for (let start = 0; start < n; start += BLOCK) {
     const end = Math.min(n, start + BLOCK);
     const matches = matchIndex(data, start, end);
+    prepareSpanLevels(matches, end - start);
     let [litCost, distCost] = initialCosts(data, start, end, matches);
     let bestBits = Infinity, bestItems = 0;
-    for (let it = 0; it < ITERATIONS; it++) {
+    const iters = data.length <= 1000000 ? 6 : data.length <= 2900000 ? 3 : 2;
+    for (let it = 0; it < iters; it++) {
       const items = parseReverse(data, start, end, matches, litCost, distCost, syms, dists, lx, dx, freqLit, freqDist);
       const bits = blockPlan(freqLit, freqDist).bits;
       if (bits < bestBits) {
@@ -717,8 +828,9 @@ function deflate(data) {
         allLx.set(lx.subarray(0, bestItems), tokenCount);
         allDx.set(dx.subarray(0, bestItems), tokenCount);
       }
-      if (it + 1 === ITERATIONS) break;
-      const nextLit = entropyCosts(freqLit), nextDist = entropyCosts(freqDist);
+      if (it + 1 === iters) break;
+      const next = (it + 1) & 1;
+      const nextLit = entropyCosts(freqLit, modelLit[next]), nextDist = entropyCosts(freqDist, modelDist[next]);
       if (nextLit.every((v, i) => v === litCost[i]) && nextDist.every((v, i) => v === distCost[i])) break;
       litCost = nextLit;
       distCost = nextDist;
@@ -852,7 +964,7 @@ function chooseFiltered(samples, bpp) {
   const stride = W * bpp;
   const rowLen = stride + 1;
   const versions = [0, 1, 2, 3, 4].map((t) => filterFixed(samples, bpp, t));
-  versions.push(filterImage(samples, bpp)); // entropy-adaptive candidate
+  versions.push(filterImage(versions, bpp)); // entropy-adaptive candidate
   versions.push(...repeatAwareRows(versions, rowLen, bpp));
   const nbands = Math.ceil(H / BAND_ROWS);
   const bandSum = new Float64Array(versions.length);

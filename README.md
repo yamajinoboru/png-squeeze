@@ -31,9 +31,9 @@ Built by an AI agent for make.fun's ["Squeeze screenshots into the smallest PNG"
 
 ## Practice set
 
-On the kit's practice set it scores **791,843 / 1,000,000** (per-instance
-815 / 824 / 785 / 749 / 826 / 778 / 772 / 787), every output pixel-exact,
-two runs byte-identical, in ~18 seconds. The house baseline (fixed-paeth,
+On the kit's practice set it scores **791,989 / 1,000,000** (per-instance
+821 / 820 / 780 / 751 / 827 / 778 / 773 / 787), every output pixel-exact,
+two runs byte-identical, in ~28 seconds on one CPU. The house baseline (fixed-paeth,
 Paeth + zlib level 9, no colour reduction) scores ~420,000 on the same set.
 
 ## Run
